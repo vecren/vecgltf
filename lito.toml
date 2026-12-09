@@ -4,6 +4,18 @@ version = "0.1.0"
 authors = ["hypengw <hypengwip@gmail.com>"]
 license = "MIT OR Apache-2.0"
 
+[package.publish]
+include = [
+    "lito.toml",
+    "release.xml",
+    "LICENSE-*",
+    "build.lua",
+    "src/**",
+    "shaders/**",
+    "third_party/**",
+    "benches/**",
+]
+
 [lib]
 name = "vecgltf"
 module = "vecgltf"
@@ -17,7 +29,7 @@ rtti = false
 rstd-std = { version = "0.1.5", pub = true }
 rstd-json = { version = "0.1.5", pub = true }
 licrypto = { version = "0.2.1" }
-vrento = { git = "https://github.com/vecren/vrento.git", pub = true }
+vrento = { version = "0.1.0", pub = true }
 lito-spirv = { version = "0.1.0" }
 
 [build-tools.glslang]

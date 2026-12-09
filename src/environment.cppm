@@ -157,12 +157,13 @@ auto upload_environment_image(mut_ref<dyn<vrento::texture::TextureDevice>> devic
     -> Result<vrento::texture::PreparedImage, vrento::texture::Error> {
     LoadScope scope(trace, LoadEvent::EnvironmentImage);
     if (mips.is_empty()) return Err(vrento::texture::Error { vrento::texture::ErrorKind::Invalid });
-    auto image                     = Arc<vrento::Image>::make();
-    image->header.format           = vrento::TextureFormat::RGBA32F;
-    image->header.sample.minFilter = image->header.sample.magFilter = filter;
-    image->header.sample.wrapS =
+    auto image_owner = Arc<vrento::Image>::make();
+    auto& image = *image_owner.get_mut().unwrap();
+    image.header.format           = vrento::TextureFormat::RGBA32F;
+    image.header.sample.minFilter = image.header.sample.magFilter = filter;
+    image.header.sample.wrapS =
         wrap ? vrento::TextureWrap::REPEAT : vrento::TextureWrap::CLAMP_TO_EDGE;
-    image->header.sample.wrapT = vrento::TextureWrap::CLAMP_TO_EDGE;
+    image.header.sample.wrapT = vrento::TextureWrap::CLAMP_TO_EDGE;
     vrento::Image::Slot slot;
     slot.width  = int(at(mips, 0).width);
     slot.height = int(at(mips, 0).height);
@@ -176,11 +177,12 @@ auto upload_environment_image(mut_ref<dyn<vrento::texture::TextureDevice>> devic
         });
         slot.mipmaps.push(rstd::move(data));
     }
-    image->slots.push(rstd::move(slot));
+    image.slots.push(rstd::move(slot));
     LoadScope                            prepare(trace, LoadEvent::ImagePrepare);
     vrento::texture::ImagePrepareContext context(device);
     auto                                 prepared =
-        rstd::as<vrento::texture::TextureContentPreparer>(context).PrepareImage(rstd::move(image));
+        rstd::as<vrento::texture::TextureContentPreparer>(context)
+            .PrepareImage(rstd::move(image_owner));
     if (prepared.is_err()) return Err(prepared.unwrap_err());
     auto result = prepared.unwrap();
     return Ok(rstd::move(result[usize()]));

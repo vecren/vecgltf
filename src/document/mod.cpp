@@ -38,8 +38,8 @@ struct DocumentIssues {
 
 class DocumentReader {
     rstd::json::Reader reader_;
-    Arc<doc::Data>     data_;
-    Arc<MetadataStore> metadata_;
+    doc::Data* const   data_;
+    MetadataStore* const metadata_;
     DocumentOptions    options_;
     String             source_;
     Option<Error>      fatal_;
@@ -1171,14 +1171,11 @@ class DocumentReader {
     }
 
 public:
-    DocumentReader(ref<str>           json,
-                   Arc<doc::Data>     data,
-                   Arc<MetadataStore> metadata,
-                   DocumentOptions    options,
-                   ref<str>           source)
+    DocumentReader(ref<str> json, doc::Data& data, MetadataStore& metadata,
+                   DocumentOptions options, ref<str> source)
         : reader_(json, { .max_depth = options.max_depth }),
-          data_(rstd::move(data)),
-          metadata_(rstd::move(metadata)),
+          data_(&data),
+          metadata_(&metadata),
           options_(options),
           source_(String::make(source)) {}
     auto read() -> Result<empty, Error> {
@@ -1426,10 +1423,11 @@ auto ParseDocument(DocumentBytes bytes, DocumentOptions options, ref<str> source
         return result;
     };
     static rstd::sync::atomic::Atomic<u64> next { u64(1) };
-    auto                                   metadata = Arc<MetadataStore>::make();
-    metadata->identity = next.fetch_add(u64(1), rstd::sync::atomic::Ordering::Relaxed);
-    auto data          = Arc<doc::Data>::make(bytes.clone(), metadata.clone());
-    data->label        = String::make(source);
+    auto metadata_owner = Arc<MetadataStore>::make();
+    auto& metadata = *metadata_owner.get_mut().unwrap();
+    metadata.identity = next.fetch_add(u64(1), rstd::sync::atomic::Ordering::Relaxed);
+    doc::Data data(bytes.clone(), rstd::move(metadata_owner));
+    data.label = String::make(source);
     usize json_offset {}, json_length = bytes->len();
     if (bytes->len() >= usize(4) && read_u32(0) == 0x46546c67u) {
         if (bytes->len() < usize(12) || read_u32(4) != 2 || usize(read_u32(8)) != bytes->len())
@@ -1461,7 +1459,7 @@ auto ParseDocument(DocumentBytes bytes, DocumentOptions options, ref<str> source
                                        "GLB.BIN"_str,
                                        "BIN must be the second and unique BIN chunk"_str));
                 found_bin    = true;
-                data->binary = Some(doc::ByteRange { u64(offset), u64(length) });
+                data.binary = Some(doc::ByteRange { u64(offset), u64(length) });
             }
             offset += length;
             ++chunk_index;
@@ -1479,14 +1477,14 @@ auto ParseDocument(DocumentBytes bytes, DocumentOptions options, ref<str> source
     auto text  = rstd::str_::from_utf8(input);
     if (text.is_err())
         return Err(failure(ErrorKind::Parse, "document"_str, "JSON is not valid UTF-8"_str));
-    DocumentReader reader(text.unwrap(), data.clone(), metadata.clone(), options, source);
+    DocumentReader reader(text.unwrap(), data, metadata, options, source);
     auto           parsed = reader.read();
     if (parsed.is_err()) return Err(parsed.unwrap_err());
-    compact_metadata(*data, *metadata);
-    for (unsigned parent = 0; parent < count(data->nodes); ++parent)
-        for (auto child : at(data->nodes, parent).children)
-            if (child < count(data->nodes)) at(data->nodes, child).parent = parent;
-    Document result(rstd::move(data));
+    compact_metadata(data, metadata);
+    for (unsigned parent = 0; parent < count(data.nodes); ++parent)
+        for (auto child : at(data.nodes, parent).children)
+            if (child < count(data.nodes)) at(data.nodes, child).parent = parent;
+    Document result(Arc<doc::Data>::make(rstd::move(data)));
     auto     validated = ValidateDocument(result);
     if (validated.is_err()) return Err(validated.unwrap_err());
     return Ok(rstd::move(result));

@@ -56,7 +56,8 @@ struct AssetBuilder {
     const LoadOptions&      options;
     ref<str>                source;
     AccessorReader          reader;
-    Arc<Asset>              asset { Arc<Asset>::make() };
+    Arc<Asset>              asset_owner { Arc<Asset>::make() };
+    Asset* const            asset { &*asset_owner.get_mut().unwrap() };
     usize                   vertices {}, indices_count {}, decoded_pixels {};
     explicit AssetBuilder(const ResolvedDocument& value)
         : resolved(value),
@@ -762,7 +763,7 @@ auto BuildAsset(ResolvedDocument input) -> Result<Arc<Asset>, Error> {
     builder.asset->source          = String::make(builder.source);
     static rstd::sync::atomic::Atomic<u64> next { u64(1) };
     builder.asset->generation = next.fetch_add(u64(1), rstd::sync::atomic::Ordering::Relaxed);
-    return Ok(rstd::move(builder.asset));
+    return Ok(rstd::move(builder.asset_owner));
 }
 auto LoadAsset(LoadInput input) -> Result<Arc<Asset>, Error> {
     LoadScope scope(input.context.options.trace, LoadEvent::Asset);

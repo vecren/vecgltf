@@ -43,9 +43,10 @@ auto prepare_cpu_texture(mut_ref<dyn<vrento::texture::TextureDevice>> device,
                          bool                                         srgb,
                          const LoadTrace&                             trace)
     -> Result<vrento::texture::PreparedImage, vrento::texture::Error> {
-    auto image           = Arc<vrento::Image>::make();
-    image->header.format = srgb ? vrento::TextureFormat::RGBA8_SRGB : vrento::TextureFormat::RGBA8;
-    image->header.sample = texture_sample({});
+    auto image_owner = Arc<vrento::Image>::make();
+    auto& image = *image_owner.get_mut().unwrap();
+    image.header.format = srgb ? vrento::TextureFormat::RGBA8_SRGB : vrento::TextureFormat::RGBA8;
+    image.header.sample = texture_sample({});
     vrento::Image::Slot slot;
     slot.width  = int(source.width);
     slot.height = int(source.height);
@@ -95,11 +96,12 @@ auto prepare_cpu_texture(mut_ref<dyn<vrento::texture::TextureDevice>> device,
         height = next_height;
     }
     mipmaps.finish();
-    image->slots.push(rstd::move(slot));
+    image.slots.push(rstd::move(slot));
     LoadScope                            prepare(trace, LoadEvent::ImagePrepare);
     vrento::texture::ImagePrepareContext context(device);
     auto                                 prepared =
-        rstd::as<vrento::texture::TextureContentPreparer>(context).PrepareImage(rstd::move(image));
+        rstd::as<vrento::texture::TextureContentPreparer>(context)
+            .PrepareImage(rstd::move(image_owner));
     if (prepared.is_err()) return Err(prepared.unwrap_err());
     auto result = prepared.unwrap();
     return Ok(rstd::move(result[usize()]));
@@ -132,9 +134,10 @@ auto prepare_gpu_texture(const vrento::vulkan::DeviceSession&         session,
     if (sampler.is_err()) return Err(sampler.unwrap_err());
     prepare.finish();
 
-    auto image           = Arc<vrento::Image>::make();
-    image->header.format = description.format;
-    image->header.sample = texture_sample({});
+    auto image_owner = Arc<vrento::Image>::make();
+    auto& image = *image_owner.get_mut().unwrap();
+    image.header.format = description.format;
+    image.header.sample = texture_sample({});
     vrento::Image::Slot slot;
     slot.width  = int(source.width);
     slot.height = int(source.height);
@@ -151,13 +154,13 @@ auto prepare_gpu_texture(const vrento::vulkan::DeviceSession&         session,
     base.data    = vrento::ImageDataPtr(pointer, [owner = rstd::move(pixels)](rstd::uint8_t*) {
     });
     slot.mipmaps.push(rstd::move(base));
-    image->slots.push(rstd::move(slot));
+    image.slots.push(rstd::move(slot));
     tex::TextureUpload upload;
     upload.target = view;
     upload.width  = source.width;
     upload.height = source.height;
     upload.bytes =
-        tex::TextureUploadPayload::FromImage(rstd::move(image), usize(), usize()).unwrap();
+        tex::TextureUploadPayload::FromImage(rstd::move(image_owner), usize(), usize()).unwrap();
     tex::PreparedImage prepared { view, sampler.unwrap() };
     prepared.uploads.push(rstd::move(upload));
     return Ok(PreparedTextureImage { rstd::move(prepared), Some(program.unwrap()) });

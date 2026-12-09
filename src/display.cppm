@@ -165,17 +165,15 @@ struct Parameters {
 static_assert(sizeof(Parameters) == 160);
 struct Core {
     vk::DeviceSession                      session;
-    vk::BufferManager                      buffers;
-    Option<vk::TextureContext>             images;
-    registry::DescriptorSystem             descriptors;
+    rstd::sync::Mutex<vk::BufferManager>          buffers;
+    rstd::sync::Mutex<Option<vk::TextureContext>> images;
+    rstd::sync::Mutex<registry::DescriptorSystem> descriptors;
     res::DescriptorLayoutHandle            descriptor_layout;
     Option<registry::PipelineLayoutResult> layout;
     Vec<res::PipelineRecipeHandle>         recipes;
-    Option<vk::PipelinePreparationQueue>   preparation;
-    Vec<registry::PipelineResourceResult>  warmed;
+    rstd::sync::Mutex<Option<vk::PipelinePreparationQueue>> preparation;
     vk::GraphicsScopeCache                 scopes;
     Option<tex::SamplerRef>                sampler;
-    Option<tex::SubmissionReceipt>         latest;
     explicit Core(vk::DeviceSession value): session(rstd::move(value)), buffers(session.device()) {}
     ~Core() {
         for (const auto& recipe : recipes)
@@ -193,17 +191,17 @@ auto initialize(Core& core, vk::PipelinePreparationMode mode) -> Result<empty, E
     auto preparation = vk::PipelinePreparationQueue::create(core.session, mode);
     if (preparation.is_err())
         return Err(cause("display preparation"_str, preparation.unwrap_err()));
-    core.preparation = Some(preparation.unwrap());
-    if (! core.buffers.init())
+    *core.preparation.lock().unwrap() = Some(preparation.unwrap());
+    if (! core.buffers.lock().unwrap()->init())
         return Err(error("display buffers"_str, "initialization failed"_str));
     auto images = vk::TextureContext::create(core.session);
     if (images.is_err()) return Err(texture_error(images.unwrap_err()));
-    core.images = Some(images.unwrap());
+    *core.images.lock().unwrap() = Some(images.unwrap());
     tex::SamplerDesc sampler;
     sampler.sample.minFilter = sampler.sample.magFilter = vrento::TextureFilter::LINEAR;
     sampler.sample.mipFilter                            = vrento::TextureMipmapFilter::None;
     sampler.sample.wrapS = sampler.sample.wrapT = vrento::TextureWrap::CLAMP_TO_EDGE;
-    auto sampled                                = core.images->CreateSampler(sampler);
+    auto sampled = (*core.images.lock().unwrap())->CreateSampler(sampler);
     if (sampled.is_err()) return Err(texture_error(sampled.unwrap_err()));
     core.sampler = Some(sampled.unwrap());
     vk::DescriptorSetInfo set;
@@ -280,12 +278,10 @@ struct Frame {
     Option<vk::BufferUploadBatchLease> uploads;
     tex::SubmissionReceipt             receipt;
     Frame(Arc<Core> owner, tex::SubmissionReceipt work)
-        : core(rstd::move(owner)), receipt(rstd::move(work)) {
-        core->latest = Some(tex::SubmissionReceipt(receipt));
-    }
+        : core(rstd::move(owner)), receipt(rstd::move(work)) {}
     ~Frame() {
         if (uploads && ! receipt.submitted() && ! core->session.lost())
-            if (! core->buffers.RestoreUploads(uploads.take().unwrap()))
+            if (! core->buffers.lock().unwrap()->RestoreUploads(uploads.take().unwrap()))
                 rstd::panic("cannot restore cancelled display uploads");
     }
 };
@@ -343,7 +339,8 @@ struct Factory {
                       const vk::PassCompileContext&)
         -> Result<vrento::Preparation<Arc<dyn<vk::VulkanPass>>>, vk::GraphExecutionError> {
         auto prepared =
-            core->preparation->prepare(core->recipes[usize(unsigned(desc.recipe))], desc.signature);
+            (*core->preparation.lock().unwrap())->prepare(
+                core->recipes[usize(unsigned(desc.recipe))], desc.signature);
         if (prepared.is_err())
             return Err(vk::GraphExecutionError {
                 vk::GraphExecutionStage::Prepare,
@@ -434,9 +431,10 @@ auto scratch(Frame& frame, tex::Extent size) -> Result<tex::TextureViewRef, Erro
     description.extent = size;
     description.format = vrento::TextureFormat::RGBA16F;
     description.usage  = tex::Usage::Sampled | tex::Usage::ColorAttachment;
-    auto texture       = frame.core->images->CreateTexture(description);
+    auto device = frame.core->images.lock().unwrap();
+    auto texture = (*device)->CreateTexture(description);
     if (texture.is_err()) return Err(texture_error(texture.unwrap_err()));
-    auto view = frame.core->images->CreateView(texture.unwrap(), {});
+    auto view = (*device)->CreateView(texture.unwrap(), {});
     if (view.is_err()) return Err(texture_error(view.unwrap_err()));
     frame.scratch.push(view.unwrap());
     return Ok(frame.scratch.last().unwrap().get());
@@ -541,6 +539,8 @@ auto ValidateDisplayOptions(const DisplayOptions& options) -> Result<empty, Erro
 }
 class DisplayRenderer {
     Arc<display::Core>               core_;
+    Vec<vrento::resource_registry::PipelineResourceResult> warmed_;
+    Option<vrento::texture::SubmissionReceipt> latest_;
     Option<vrento::vulkan::Renderer> compiler_;
     Option<display::Shape>           shape_;
     DisplayStatistics                statistics_;
@@ -607,7 +607,7 @@ public:
         if (! session.valid())
             return Err(display::error("display create"_str, "invalid device"_str));
         auto core        = Arc<display::Core>::make(rstd::move(session));
-        auto initialized = display::initialize(*core, mode);
+        auto initialized = display::initialize(*core.get_mut().unwrap(), mode);
         if (initialized.is_err()) return Err(initialized.unwrap_err());
         return Ok(DisplayRenderer(rstd::move(core)));
     }
@@ -616,7 +616,7 @@ public:
         return compiler_ ? compiler_->statistics() : vrento::vulkan::RendererStatistics {};
     }
     auto upload_statistics() const -> vrento::vulkan::BufferUploadStatistics {
-        return core_->buffers.statistics();
+        return core_->buffers.lock().unwrap()->statistics();
     }
     auto prepare_target(const DisplayTarget& target, bool retry = false)
         -> Result<vrento::resource_registry::PipelineReadiness, Error> {
@@ -634,7 +634,7 @@ public:
             vk::RenderPassResourceDesc signature;
             signature.color_format         = vk::ToVkType(format);
             signature.has_depth_attachment = false;
-            auto prepared                  = core_->preparation->prepare(
+            auto prepared                  = (*core_->preparation.lock().unwrap())->prepare(
                 core_->recipes[usize(unsigned(stage))], signature, retry);
             if (prepared.is_err())
                 return Err(cause("display prepare target"_str, prepared.unwrap_err()));
@@ -646,9 +646,9 @@ public:
             pending |= value.status == registry::PipelineReadiness::Pending;
             if (value.pipeline) {
                 bool retained {};
-                for (const auto& cached : core_->warmed)
+                for (const auto& cached : warmed_)
                     retained |= cached.handle == value.pipeline->handle;
-                if (! retained) core_->warmed.push(value.pipeline.take().unwrap());
+                if (! retained) warmed_.push(value.pipeline.take().unwrap());
             }
             return Ok(empty {});
         };
@@ -701,8 +701,8 @@ public:
         if (! work.valid() || work.receipt().status() != tex::SubmissionStatus::Recording)
             return Err(
                 error("display record"_str, "submission is not recording"_str, ErrorKind::Busy));
-        if (core_->latest && (core_->latest->status() == tex::SubmissionStatus::Recording ||
-                              core_->latest->uncertain()))
+        if (latest_ && (latest_->status() == tex::SubmissionStatus::Recording ||
+                        latest_->uncertain()))
             return Err(error("display record"_str,
                              "previous display submission has not been accepted"_str,
                              ErrorKind::Busy));
@@ -722,7 +722,9 @@ public:
         } guard { work };
         auto native = vk::native_recording(work, core_->session);
         if (native.is_err()) return Err(texture_error(native.unwrap_err()));
-        auto frame     = Arc<Frame>::make(core_.clone(), work.receipt());
+        auto frame_owner = Arc<Frame>::make(core_.clone(), work.receipt());
+        auto* frame = &*frame_owner.get_mut().unwrap();
+        latest_ = Some(tex::SubmissionReceipt(frame->receipt));
         auto populated = populate(*frame, source, target, options);
         if (populated.is_err()) return Err(populated.unwrap_err());
         Shape                           shape;
@@ -749,19 +751,21 @@ public:
             shape.draws.push(rstd::move(draw));
         }
         for (usize i {}; i < frame->stages.len(); ++i) {
-            auto& stage      = frame->stages[i];
-            stage.parameters = core_->buffers.Allocate(
-                { sizeof(Parameters),
-                  core_->session.device().limits().minUniformBufferOffsetAlignment,
-                  vk::BufferUploadClass::Uniform });
-            if (! stage.parameters ||
-                core_->buffers
-                    .QueueWrite(*stage.parameters,
-                                slice<rstd::uint8_t>::from_raw_parts(
-                                    reinterpret_cast<const rstd::uint8_t*>(&stage.values),
-                                    usize(sizeof(Parameters))))
-                    .is_none())
-                return Err(error("display parameters"_str, "allocation or upload failed"_str));
+            auto& stage = frame->stages[i];
+            {
+                auto buffers = core_->buffers.lock().unwrap();
+                stage.parameters = buffers->Allocate(
+                    { sizeof(Parameters),
+                      core_->session.device().limits().minUniformBufferOffsetAlignment,
+                      vk::BufferUploadClass::Uniform });
+                if (! stage.parameters ||
+                    buffers->QueueWrite(*stage.parameters,
+                                        slice<rstd::uint8_t>::from_raw_parts(
+                                            reinterpret_cast<const rstd::uint8_t*>(&stage.values),
+                                            usize(sizeof(Parameters))))
+                        .is_none())
+                    return Err(error("display parameters"_str, "allocation or upload failed"_str));
+            }
             registry::DescriptorImageBinding images[sampler_count];
             for (unsigned j = 0; j < sampler_count; ++j) {
                 auto sampled = vk::sampled_image(stage.sampled[j], *core_->sampler);
@@ -771,7 +775,7 @@ public:
             registry::DescriptorBufferBinding buffer {
                 1, stage.parameters->buffer(), stage.parameters->offset(), sizeof(Parameters)
             };
-            auto descriptor = core_->descriptors.Prepare(
+            auto descriptor = core_->descriptors.lock().unwrap()->Prepare(
                 core_->session.device(),
                 0,
                 **core_->session.graphics_resources().descriptors.Resolve(core_->descriptor_layout),
@@ -787,13 +791,16 @@ public:
         }
         const auto&               dispatch = core_->session.device().handle().Dispatch();
         vvk::CommandBuffer        command(native.unwrap(), dispatch);
-        vk::RecordedBufferUploads recorded;
-        if (core_->buffers.HasPendingUploads()) {
-            if (! core_->buffers.RecordPendingUploads(command, recorded))
-                return Err(error("display upload"_str, "buffer recording failed"_str));
-            frame->uploads = core_->buffers.CommitRecordedUploads(rstd::move(recorded));
-            if (! frame->uploads)
-                return Err(error("display upload"_str, "buffer upload lease failed"_str));
+        {
+            auto buffers = core_->buffers.lock().unwrap();
+            vk::RecordedBufferUploads recorded;
+            if (buffers->HasPendingUploads()) {
+                if (! buffers->RecordPendingUploads(command, recorded))
+                    return Err(error("display upload"_str, "buffer recording failed"_str));
+                frame->uploads = buffers->CommitRecordedUploads(rstd::move(recorded));
+                if (! frame->uploads)
+                    return Err(error("display upload"_str, "buffer upload lease failed"_str));
+            }
         }
         core_->scopes.collect();
         if (! compiler_) {
@@ -899,11 +906,11 @@ public:
             if (bound.is_err()) return Err(graph_error(bound.unwrap_err()));
         }
         Vec<vk::PassFrameBinding> frames;
-        for (usize i {}; i < frame->stages.len(); ++i) {
+        for (usize i {}; i < frame_owner->stages.len(); ++i) {
             auto input = compiled.frame<Pass>(
                 { i.to_primitive() + 1 },
                 1,
-                Prepared::FrameData { frame.clone(), unsigned(i.to_primitive()) });
+                Prepared::FrameData { frame_owner.clone(), unsigned(i.to_primitive()) });
             if (input.is_err()) return Err(graph_error(input.unwrap_err()));
             frames.push(input.unwrap());
         }
@@ -925,10 +932,11 @@ public:
     void close() {
         compiler_ = None();
         shape_    = None();
-        if (core_ && core_->preparation) {
-            core_->preparation->close();
-            core_->warmed.clear();
+        if (core_) {
+            auto preparation = core_->preparation.lock().unwrap();
+            if (*preparation) (*preparation)->close();
         }
+        warmed_.clear();
     }
 };
 } // namespace vecgltf

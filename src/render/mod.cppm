@@ -315,18 +315,17 @@ enum class ModelPipeline : unsigned
 struct RenderCore {
     vk::DeviceSession                          session;
     LoadTrace                                  trace;
-    vk::BufferManager                          buffers;
-    Option<vk::TextureContext>                 image_device;
+    rstd::sync::Mutex<vk::BufferManager>          buffers;
+    rstd::sync::Mutex<Option<vk::TextureContext>> image_device;
     registry::DescriptorLayoutRegistry&        descriptor_layouts;
-    registry::DescriptorSystem                 descriptors;
+    rstd::sync::Mutex<registry::DescriptorSystem> descriptors;
     res::DescriptorLayoutHandle                frame_layout, material_layout, storage_layout;
     Option<vk::BufferAllocation>               zero_buffer;
     Option<registry::PipelineLayoutResult>     layout;
     Vec<res::PipelineRecipeHandle>             recipes;
-    Option<vk::PipelinePreparationQueue>       preparation;
+    rstd::sync::Mutex<Option<vk::PipelinePreparationQueue>> preparation;
     vk::GraphicsScopeCache                     scopes;
-    Vec<registry::PipelineResourceResult>      warmed;
-    Option<vrento::texture::SubmissionReceipt> latest;
+    rstd::sync::Mutex<Vec<registry::PipelineResourceResult>> warmed;
     Option<vrento::texture::SamplerRef>        shadow_sampler;
     explicit RenderCore(vk::DeviceSession device, LoadTrace observer)
         : session(rstd::move(device)),
@@ -446,12 +445,10 @@ struct ModelFrameResources {
                         vrento::texture::SubmissionReceipt submission)
         : prepared(rstd::move(source)),
           depth(rstd::move(depth_view)),
-          receipt(rstd::move(submission)) {
-        prepared->core->latest = Some(vrento::texture::SubmissionReceipt(receipt));
-    }
+          receipt(rstd::move(submission)) {}
     ~ModelFrameResources() {
         if (uploads && ! receipt.submitted() && ! prepared->core->session.lost()) {
-            if (! prepared->core->buffers.RestoreUploads(uploads.take().unwrap()))
+            if (! prepared->core->buffers.lock().unwrap()->RestoreUploads(uploads.take().unwrap()))
                 rstd::panic("cannot restore cancelled model uploads");
         }
     }
@@ -477,18 +474,18 @@ auto initialize(RenderCore& core, vk::PipelinePreparationMode mode) -> Result<em
     auto      preparation = vk::PipelinePreparationQueue::create(core.session, mode);
     if (preparation.is_err())
         return Err(backend_error("pipeline worker"_str, preparation.unwrap_err()));
-    core.preparation = Some(preparation.unwrap());
-    if (! core.buffers.init())
+    *core.preparation.lock().unwrap() = Some(preparation.unwrap());
+    if (! core.buffers.lock().unwrap()->init())
         return Err(render_error("buffer manager"_str, "initialization failed"_str));
     auto image_device = vk::TextureContext::create(core.session);
     if (image_device.is_err()) return Err(texture_error(image_device.unwrap_err()));
-    core.image_device = Some(image_device.unwrap());
+    *core.image_device.lock().unwrap() = Some(image_device.unwrap());
     vrento::texture::SamplerDesc shadow_sampler;
     shadow_sampler.sample.minFilter = shadow_sampler.sample.magFilter =
         vrento::TextureFilter::NEAREST;
     shadow_sampler.sample.mipFilter = vrento::TextureMipmapFilter::None;
     shadow_sampler.sample.wrapS = shadow_sampler.sample.wrapT = vrento::TextureWrap::CLAMP_TO_EDGE;
-    auto sampled = core.image_device->CreateSampler(shadow_sampler);
+    auto sampled = (*core.image_device.lock().unwrap())->CreateSampler(shadow_sampler);
     if (sampled.is_err()) return Err(texture_error(sampled.unwrap_err()));
     core.shadow_sampler = Some(sampled.unwrap());
     vk::DescriptorSetInfo frame_info, material_info;
@@ -568,14 +565,14 @@ auto initialize(RenderCore& core, vk::PipelinePreparationMode mode) -> Result<em
         auto handle = recipe.unwrap();
         core.recipes.push(res::PipelineRecipeHandle(handle));
         if (! warm) return Ok(empty {});
-        auto ready = core.preparation->prepare(handle, signature);
+        auto ready = (*core.preparation.lock().unwrap())->prepare(handle, signature);
         if (ready.is_err()) return Err(backend_error("pipeline"_str, ready.unwrap_err()));
         auto prepared = ready.unwrap();
         if (prepared.error)
             return Err(backend_error("pipeline"_str, prepared.error.take().unwrap()));
         if (prepared.status == registry::PipelineReadiness::Failed)
             return Err(render_error("pipeline"_str, "preparation failed"_str));
-        if (prepared.pipeline) core.warmed.push(prepared.pipeline.take().unwrap());
+        if (prepared.pipeline) core.warmed.lock().unwrap()->push(prepared.pipeline.take().unwrap());
         return Ok(empty {});
     };
     VkVertexInputBindingDescription binding { 0, sizeof(ModelVertex), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -637,13 +634,12 @@ auto initialize(RenderCore& core, vk::PipelinePreparationMode mode) -> Result<em
         if (transparent.is_err()) return transparent;
     }
     core.zero_buffer =
-        core.buffers.Allocate({ 16,
+        core.buffers.lock().unwrap()->Allocate({ 16,
                                 core.session.device().limits().minStorageBufferOffsetAlignment,
                                 vk::BufferUploadClass::Storage });
     Vec4 zero {};
     if (core.zero_buffer.is_none() ||
-        core.buffers
-            .QueueWrite(*core.zero_buffer,
+        core.buffers.lock().unwrap()->QueueWrite(*core.zero_buffer,
                         slice<rstd::uint8_t>::from_raw_parts(
                             reinterpret_cast<const rstd::uint8_t*>(&zero), usize(sizeof(zero))))
             .is_none())
@@ -688,12 +684,12 @@ auto initialize(RenderCore& core, vk::PipelinePreparationMode mode) -> Result<em
         shader(shaders::model_shadow_fragment.words, vrento::ShaderType::FRAGMENT);
     return add(rstd::move(caster), false);
 }
-auto bind_storage(RenderCore& core, const vk::BufferAllocation& buffer, unsigned set)
+auto bind_storage(const RenderCore& core, const vk::BufferAllocation& buffer, unsigned set)
     -> Result<registry::PreparedDescriptorBinding, Error> {
     registry::DescriptorBufferBinding binding {
         0, buffer.buffer(), buffer.offset(), buffer.size(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
     };
-    auto result = core.descriptors.Prepare(
+    auto result = core.descriptors.lock().unwrap()->Prepare(
         core.session.device(),
         set,
         **core.descriptor_layouts.Resolve(core.storage_layout),
@@ -704,7 +700,7 @@ auto bind_storage(RenderCore& core, const vk::BufferAllocation& buffer, unsigned
     return Ok(result.unwrap());
 }
 
-void record_geometry(ModelFrameResources&                    resources,
+void record_geometry(const ModelFrameResources&              resources,
                      const ModelDraw&                        draw,
                      VkCommandBuffer                         cmd,
                      VkPipeline                              pipeline,
@@ -828,7 +824,8 @@ struct ModelPassFactory {
         -> Result<vrento::Preparation<Arc<dyn<vk::VulkanPass>>>, vk::GraphExecutionError> {
         Vec<registry::PipelineResourceResult> pipelines;
         for (unsigned i = 0; i < unsigned(ModelPipeline::Shadow); ++i) {
-            auto prepared = core->preparation->prepare(core->recipes[usize(i)], desc.signature);
+            auto prepared = (*core->preparation.lock().unwrap())->prepare(
+                core->recipes[usize(i)], desc.signature);
             if (prepared.is_err())
                 return Err(vk::GraphExecutionError {
                     vk::GraphExecutionStage::Prepare,
@@ -919,7 +916,7 @@ struct ShadowPassFactory {
                             const vk::PassExecutionInfo& execution,
                             const vk::PassCompileContext&)
         -> Result<vrento::Preparation<Arc<dyn<vk::VulkanPass>>>, vk::GraphExecutionError> {
-        auto prepared = core->preparation->prepare(
+        auto prepared = (*core->preparation.lock().unwrap())->prepare(
             core->recipes[usize(unsigned(ModelPipeline::Shadow))], desc.signature);
         if (prepared.is_err())
             return Err(vk::GraphExecutionError {
@@ -1038,6 +1035,7 @@ struct RendererStatistics {
 };
 class Renderer {
     Arc<RenderCore>                         core_;
+    Option<vrento::texture::SubmissionReceipt> latest_;
     Option<Arc<PreparedEnvironment>>        environment_;
     Option<vrento::texture::TextureViewRef> depth_;
     VkExtent2D                              extent_ {};
@@ -1086,23 +1084,24 @@ class Renderer {
             width  = width > 1 ? width / 2 : 1;
             height = height > 1 ? height / 2 : 1;
         }
-        auto environment     = Arc<PreparedEnvironment>::make(core_.clone());
-        environment->max_lod = float(count(source.specular) - 1);
-        environment->lod_scale =
-            source.specular_lod_scale == -1 ? environment->max_lod : source.specular_lod_scale;
-        environment->lod_exponent = source.specular_lod_exponent;
+        PreparedEnvironment environment(core_.clone());
+        environment.max_lod = float(count(source.specular) - 1);
+        environment.lod_scale =
+            source.specular_lod_scale == -1 ? environment.max_lod : source.specular_lod_scale;
+        environment.lod_exponent = source.specular_lod_exponent;
         auto add                  = [&](Vec<HdrImage>         images,
                                         bool                  wrap = true,
                                         vrento::TextureFilter filter =
                                             vrento::TextureFilter::LINEAR) -> Result<empty, Error> {
+            auto image_device = core_->image_device.lock().unwrap();
             auto result = upload_environment_image(
-                dyn<vrento::texture::TextureDevice>::from_ref(*core_->image_device).as_mut_ref(),
+                dyn<vrento::texture::TextureDevice>::from_ref(**image_device).as_mut_ref(),
                 rstd::move(images),
                 wrap,
                 core_->trace,
                 filter);
             if (result.is_err()) return Err(texture_error(result.unwrap_err()));
-            environment->textures.push(Arc<vrento::texture::PreparedImage>::make(result.unwrap()));
+            environment.textures.push(Arc<vrento::texture::PreparedImage>::make(result.unwrap()));
             return Ok(empty {});
         };
         auto specular = add(rstd::move(source.specular));
@@ -1119,7 +1118,7 @@ class Renderer {
         if (brdf_ready.is_err()) return brdf_ready;
         auto background_ready = add(rstd::move(background));
         if (background_ready.is_err()) return background_ready;
-        environment_ = Some(rstd::move(environment));
+        environment_ = Some(Arc<PreparedEnvironment>::make(rstd::move(environment)));
         ++statistics_.environment_preparations;
         return Ok(empty {});
     }
@@ -1136,7 +1135,7 @@ public:
         LoadScope scope(trace, LoadEvent::RendererCreate);
         if (! session.valid()) return Err(render_error("create"_str, "invalid device"_str));
         auto core        = Arc<RenderCore>::make(rstd::move(session), rstd::move(trace));
-        auto initialized = initialize(*core, mode);
+        auto initialized = initialize(*core.get_mut().unwrap(), mode);
         if (initialized.is_err()) return Err(initialized.unwrap_err());
         Renderer result(rstd::move(core));
         auto     environment = result.set_environment(default_environment());
@@ -1150,7 +1149,7 @@ public:
         return compiler_ ? compiler_->statistics() : vk::RendererStatistics {};
     }
     auto upload_statistics() const -> vk::BufferUploadStatistics {
-        return core_->buffers.statistics();
+        return core_->buffers.lock().unwrap()->statistics();
     }
     auto set_environment(HdrImage source) -> Result<empty, Error> {
         LoadScope scope(core_->trace, LoadEvent::Environment);
@@ -1174,7 +1173,8 @@ public:
             }
         }
         LoadScope scope(core_->trace, LoadEvent::PrepareAsset);
-        auto      data   = Arc<PreparedData>::make(core_.clone(), rstd::move(asset));
+        auto data_owner = Arc<PreparedData>::make(core_.clone(), rstd::move(asset));
+        auto* data = &*data_owner.get_mut().unwrap();
         auto      upload = [&](const void*           bytes,
                                rstd::size_t          size,
                                vk::BufferUploadClass usage) -> Option<vk::BufferAllocation> {
@@ -1183,11 +1183,12 @@ public:
                               : usage == vk::BufferUploadClass::Storage
                                   ? core_->session.device().limits().minStorageBufferOffsetAlignment
                                   : 4;
-            auto allocation = core_->buffers.Allocate({ size, alignment, usage });
+            auto buffers = core_->buffers.lock().unwrap();
+            auto allocation = buffers->Allocate({ size, alignment, usage });
             if (allocation.is_none()) return None();
             auto source = slice<rstd::uint8_t>::from_raw_parts(
                 static_cast<const rstd::uint8_t*>(bytes), usize(size));
-            if (core_->buffers.QueueWrite(*allocation, source).is_none()) return None();
+            if (buffers->QueueWrite(*allocation, source).is_none()) return None();
             statistics_.asset_buffer_bytes += size;
             return allocation;
         };
@@ -1198,7 +1199,8 @@ public:
             unsigned image_index =
                 index == invalid_index ? invalid_index : at(data->asset->textures, index).image;
             Option<Arc<PreparedTextureImage>> image;
-            auto device = dyn<vrento::texture::TextureDevice>::from_ref(*core_->image_device);
+            auto image_device = core_->image_device.lock().unwrap();
+            auto device = dyn<vrento::texture::TextureDevice>::from_ref(**image_device);
             for (auto& existing : data->images)
                 if (existing.image == image_index && existing.srgb == srgb)
                     image = Some(existing.source.clone());
@@ -1278,7 +1280,7 @@ public:
             registry::DescriptorBufferBinding buffer_binding {
                 5, buffer->buffer(), buffer->offset(), sizeof(parameters)
             };
-            auto descriptor = core_->descriptors.Prepare(
+            auto descriptor = core_->descriptors.lock().unwrap()->Prepare(
                 core_->session.device(),
                 1,
                 **core_->descriptor_layouts.Resolve(core_->material_layout),
@@ -1371,7 +1373,7 @@ public:
         }
         geometry.finish();
         ++statistics_.prepared_assets;
-        return Ok(PreparedAsset(rstd::move(data)));
+        return Ok(PreparedAsset(rstd::move(data_owner)));
     }
     auto resize(VkExtent2D extent) -> Result<empty, Error> {
         if (! extent.width || ! extent.height)
@@ -1381,9 +1383,10 @@ public:
         desc.extent = { extent.width, extent.height };
         desc.format = vrento::TextureFormat::D32F;
         desc.usage  = vrento::texture::Usage::DepthAttachment;
-        auto depth  = core_->image_device->CreateTexture(desc);
+        auto image_device = core_->image_device.lock().unwrap();
+        auto depth  = (*image_device)->CreateTexture(desc);
         if (depth.is_err()) return Err(texture_error(depth.unwrap_err()));
-        auto depth_view = core_->image_device->CreateView(
+        auto depth_view = (*image_device)->CreateView(
             depth.unwrap(), { vrento::texture::Dimension::D2, { vrento::texture::Aspect::Depth } });
         if (depth_view.is_err()) return Err(texture_error(depth_view.unwrap_err()));
         depth_  = Some(depth_view.unwrap());
@@ -1466,13 +1469,13 @@ private:
         description.format = vrento::TextureFormat::D32F;
         description.usage =
             vrento::texture::Usage::DepthAttachment | vrento::texture::Usage::Sampled;
-        auto supported = core_->image_device->QuerySupport(description);
+        auto supported = (*core_->image_device.lock().unwrap())->QuerySupport(description);
         if (supported.is_err()) return Err(texture_error(supported.unwrap_err()));
         vk::RenderPassResourceDesc signature;
         signature.has_color_attachment = false;
         signature.has_depth_attachment = true;
         signature.depth_format         = VK_FORMAT_D32_SFLOAT;
-        auto prepared                  = core_->preparation->prepare(
+        auto prepared                  = (*core_->preparation.lock().unwrap())->prepare(
             core_->recipes[usize(unsigned(ModelPipeline::Shadow))], signature, retry);
         if (prepared.is_err())
             return Err(backend_error("shadow preparation"_str, prepared.unwrap_err()));
@@ -1483,9 +1486,10 @@ private:
             return Err(render_error("shadow preparation"_str, "pipeline preparation failed"_str));
         if (value.pipeline) {
             bool retained {};
-            for (const auto& cached : core_->warmed)
+            auto warmed = core_->warmed.lock().unwrap();
+            for (const auto& cached : *warmed)
                 retained |= cached.handle == value.pipeline->handle;
-            if (! retained) core_->warmed.push(value.pipeline.take().unwrap());
+            if (! retained) warmed->push(value.pipeline.take().unwrap());
         }
         return Ok(value.status);
     }
@@ -1518,7 +1522,8 @@ private:
             status = ready.unwrap();
         }
         for (unsigned i = 0; i < unsigned(ModelPipeline::Shadow); ++i) {
-            auto result = core_->preparation->prepare(core_->recipes[usize(i)], signature, retry);
+            auto result = (*core_->preparation.lock().unwrap())->prepare(
+                core_->recipes[usize(i)], signature, retry);
             if (result.is_err())
                 return Err(backend_error("prepare target"_str, result.unwrap_err()));
             auto value = result.unwrap();
@@ -1528,9 +1533,10 @@ private:
                 return Err(render_error("prepare target"_str, "pipeline preparation failed"_str));
             if (value.pipeline) {
                 bool retained {};
-                for (const auto& cached : core_->warmed)
+                auto warmed = core_->warmed.lock().unwrap();
+                for (const auto& cached : *warmed)
                     retained |= cached.handle == value.pipeline->handle;
-                if (! retained) core_->warmed.push(value.pipeline.take().unwrap());
+                if (! retained) warmed->push(value.pipeline.take().unwrap());
             }
             if (value.status == registry::PipelineReadiness::Pending) status = value.status;
         }
@@ -1636,9 +1642,8 @@ private:
                 render_error("record"_str, "submission is not recording"_str, ErrorKind::Busy));
         auto queue = vk::native_queue(work, core_->session);
         if (queue.is_err()) return Err(texture_error(queue.unwrap_err()));
-        if (core_->latest &&
-            (core_->latest->status() == vrento::texture::SubmissionStatus::Recording ||
-             core_->latest->uncertain()))
+        if (latest_ && (latest_->status() == vrento::texture::SubmissionStatus::Recording ||
+                        latest_->uncertain()))
             return Err(render_error("record"_str,
                                     "previous model submission has not been accepted"_str,
                                     ErrorKind::Busy));
@@ -1758,14 +1763,14 @@ private:
         auto native_command = vk::native_recording(work, core_->session);
         if (native_command.is_err()) return Err(texture_error(native_command.unwrap_err()));
         auto command_buffer = native_command.unwrap();
-        auto resources =
+        auto resource_owner =
             Arc<ModelFrameResources>::make(prepared.data_.clone(), depth, work.receipt());
+        auto* resources = &*resource_owner.get_mut().unwrap();
+        latest_ = Some(vrento::texture::SubmissionReceipt(resources->receipt));
         resources->environment = Some(environment_->clone());
         resources->coverage    = rstd::move(destination.coverage);
-        ModelFrameData inputs { resources.clone(),
-                                Arc<Vec<ModelDraw>>::make(),
-                                options.background || options.background_color.is_some(),
-                                reversed_depth };
+        Option<DrawConstants> catcher;
+        Vec<ModelDraw> frame_draws;
         const auto     relative_view = camera_relative_view(view.view, origin);
         if (options.shadow_catcher && options.shadow_catcher->opacity > 0 &&
             ! shadow_plan.views.is_empty()) {
@@ -1776,7 +1781,7 @@ private:
                 constants.model[row] = {
                     model.m[row], model.m[4 + row], model.m[8 + row], model.m[12 + row]
                 };
-            inputs.catcher = Some(constants);
+            catcher = Some(constants);
         }
         struct PoseOffsets {
             unsigned skin { invalid_index }, weights {};
@@ -1812,13 +1817,12 @@ private:
         if (pose_bytes > core_->session.device().limits().maxStorageBufferRange)
             return Err(render_error(
                 "pose"_str, "pose data exceeds device storage range"_str, ErrorKind::Limit));
-        resources->poses = core_->buffers.Allocate(
+        resources->poses = core_->buffers.lock().unwrap()->Allocate(
             { pose_bytes,
               core_->session.device().limits().minStorageBufferOffsetAlignment,
               vk::BufferUploadClass::Storage });
         if (resources->poses.is_none() ||
-            core_->buffers
-                .QueueWrite(*resources->poses,
+            core_->buffers.lock().unwrap()->QueueWrite(*resources->poses,
                             slice<rstd::uint8_t>::from_raw_parts(
                                 reinterpret_cast<const rstd::uint8_t*>(pose_data.data()),
                                 usize(pose_bytes)))
@@ -1854,14 +1858,13 @@ private:
                                              (*environment_)->lod_exponent,
                                              __builtin_bit_cast(float, options.alpha_dither_seed),
                                              0 };
-        resources->frame_buffer          = core_->buffers.Allocate(
+        resources->frame_buffer          = core_->buffers.lock().unwrap()->Allocate(
             { sizeof(FrameParameters),
               core_->session.device().limits().minUniformBufferOffsetAlignment,
               vk::BufferUploadClass::Uniform });
         if (! resources->frame_buffer)
             return Err(render_error("frame"_str, "frame allocation failed"_str));
-        if (core_->buffers
-                .QueueWrite(*resources->frame_buffer,
+        if (core_->buffers.lock().unwrap()->QueueWrite(*resources->frame_buffer,
                             slice<rstd::uint8_t>::from_raw_parts(
                                 reinterpret_cast<const rstd::uint8_t*>(&frame_parameters),
                                 usize(sizeof(frame_parameters))))
@@ -1874,9 +1877,10 @@ private:
             description.format = vrento::TextureFormat::D32F;
             description.usage =
                 vrento::texture::Usage::DepthAttachment | vrento::texture::Usage::Sampled;
-            auto texture = core_->image_device->CreateTexture(description);
+            auto image_device = core_->image_device.lock().unwrap();
+            auto texture = (*image_device)->CreateTexture(description);
             if (texture.is_err()) return Err(texture_error(texture.unwrap_err()));
-            auto atlas = core_->image_device->CreateView(
+            auto atlas = (*image_device)->CreateView(
                 texture.unwrap(),
                 { vrento::texture::Dimension::D2, { vrento::texture::Aspect::Depth } });
             if (atlas.is_err()) return Err(texture_error(atlas.unwrap_err()));
@@ -1903,12 +1907,12 @@ private:
             }
         }
         auto upload_uniform = [&](const auto& values) -> Result<vk::BufferAllocation, Error> {
-            auto buffer = core_->buffers.Allocate(
+            auto buffers = core_->buffers.lock().unwrap();
+            auto buffer = buffers->Allocate(
                 { sizeof(values),
                   core_->session.device().limits().minUniformBufferOffsetAlignment,
                   vk::BufferUploadClass::Uniform });
-            if (! buffer || core_->buffers
-                                .QueueWrite(*buffer,
+            if (! buffer || buffers->QueueWrite(*buffer,
                                             slice<rstd::uint8_t>::from_raw_parts(
                                                 reinterpret_cast<const rstd::uint8_t*>(&values),
                                                 usize(sizeof(values))))
@@ -1948,7 +1952,7 @@ private:
                   resources->point_parameters->offset(),
                   sizeof(PointParameters) }
             };
-            auto descriptor = core_->descriptors.Prepare(
+            auto descriptor = core_->descriptors.lock().unwrap()->Prepare(
                 core_->session.device(),
                 0,
                 **core_->descriptor_layouts.Resolve(core_->frame_layout),
@@ -1983,13 +1987,16 @@ private:
             shadow.binding = Some(binding.unwrap());
         }
         LoadScope                 uploads(core_->trace, LoadEvent::Uploads);
-        vk::RecordedBufferUploads recorded;
-        if (core_->buffers.HasPendingUploads()) {
-            if (! core_->buffers.RecordPendingUploads(command, recorded))
-                return Err(render_error("upload"_str, "buffer recording failed"_str));
-            resources->uploads = core_->buffers.CommitRecordedUploads(rstd::move(recorded));
-            if (! resources->uploads)
-                return Err(render_error("upload"_str, "buffer upload lease failed"_str));
+        {
+            auto buffers = core_->buffers.lock().unwrap();
+            vk::RecordedBufferUploads recorded;
+            if (buffers->HasPendingUploads()) {
+                if (! buffers->RecordPendingUploads(command, recorded))
+                    return Err(render_error("upload"_str, "buffer recording failed"_str));
+                resources->uploads = buffers->CommitRecordedUploads(rstd::move(recorded));
+                if (! resources->uploads)
+                    return Err(render_error("upload"_str, "buffer upload lease failed"_str));
+            }
         }
         for (auto& source : prepared.data_->images) {
             auto result =
@@ -2022,7 +2029,7 @@ private:
             constants.weight_offset = at(pose_offsets, n).weights;
             constants.morph_count   = unsigned(count(primitive.morphs));
             constants.vertex_count  = gpu.vertex_count;
-            inputs.draws->push({ mesh_index, p, primitive.material, constants, draw.transparent });
+            frame_draws.push({ mesh_index, p, primitive.material, constants, draw.transparent });
         }
         GraphShape shape;
         bool       has_shadows = resources->shadow_atlas.is_some();
@@ -2374,23 +2381,27 @@ private:
                                        binding_sources[usize(id.value - 1)].clone());
             if (bound.is_err()) return Err(graph_error(bound.unwrap_err()));
         }
-        auto shared_draws  = inputs.draws.clone();
+        auto shared_draws = Arc<Vec<ModelDraw>>::make(rstd::move(frame_draws));
+        ModelFrameData inputs { resource_owner.clone(),
+                                shared_draws.clone(),
+                                options.background || options.background_color.is_some(),
+                                reversed_depth, false, rstd::move(catcher) };
         auto frame_binding = compiled.frame<ModelPass>({ 1 }, 1, rstd::move(inputs));
         if (frame_binding.is_err()) return Err(graph_error(frame_binding.unwrap_err()));
         Vec<vk::PassFrameBinding> frames;
         frames.push(frame_binding.unwrap());
         if (has_shadows) {
             auto shadow_binding = compiled.frame<ShadowPass>(
-                { 3 }, 1, ModelFrameData { resources.clone(), shared_draws.clone() });
+                { 3 }, 1, ModelFrameData { resource_owner.clone(), shared_draws.clone() });
             if (shadow_binding.is_err()) return Err(graph_error(shadow_binding.unwrap_err()));
             frames.push(shadow_binding.unwrap());
         }
-        if (resources->coverage) {
+        if (resource_owner->coverage) {
             auto coverage_binding = compiled.frame<ModelPass>(
                 { 2 },
                 1,
                 ModelFrameData {
-                    resources.clone(), rstd::move(shared_draws), false, reversed_depth, true });
+                    resource_owner.clone(), rstd::move(shared_draws), false, reversed_depth, true });
             if (coverage_binding.is_err()) return Err(graph_error(coverage_binding.unwrap_err()));
             frames.push(coverage_binding.unwrap());
         }
@@ -2426,9 +2437,10 @@ public:
         compiler_    = None();
         graph_shape_ = None();
         depth_       = None();
-        if (core_ && core_->preparation) {
-            core_->preparation->close();
-            core_->warmed.clear();
+        if (core_) {
+            auto preparation = core_->preparation.lock().unwrap();
+            if (*preparation) (*preparation)->close();
+            core_->warmed.lock().unwrap()->clear();
         }
     }
 };
