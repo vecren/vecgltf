@@ -4,15 +4,20 @@ authors = ["hypengw <hypengwip@gmail.com>"]
 source-root = ".."
 autoexamples = false
 
+[profile.base]
+exceptions = true
+host-exceptions = false
+rtti = false
+
 [dependencies]
 vecgltf = { path = ".." }
 rstd-test = { version = "0.1.5" }
 rstd-log = { version = "0.1.5" }
 rstd-json = { version = "0.1.5" }
 rstd-nostd = { version = "0.1.5", usage = "link" }
-vui-render = { version = "0.1.0" }
-vui-host = { version = "0.1.0" }
-vui = { version = "0.1.0" }
+vui-render = { version = "0.1.2" }
+vui-host = { version = "0.1.2" }
+vui = { version = "0.1.2" }
 vectext = { version = "0.1.0" }
 
 [[test]]

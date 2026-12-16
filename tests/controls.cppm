@@ -5,6 +5,7 @@ module;
 module vecgltf.tests:controls;
 import vecgltf;
 import vecgltf.render;
+import vecgltf.presentation;
 import vecgltf.viewer.camera;
 import vecgltf.viewer.panel;
 import vecgltf.viewer.model;
@@ -17,6 +18,82 @@ using namespace rstd::literals;
 namespace gltf = vecgltf;
 namespace vecgltf_test::controls
 {
+void wait_for_reload(vui::UiSession& session) {
+    auto start = rstd::time::Instant::now();
+    while (! session.delivery_pending()) {
+        rstd_assert(start.elapsed().as_millis().to_primitive() < 5000);
+        rstd::thread::sleep(rstd::time::Duration::from_millis(u64(1)));
+    }
+}
+
+TEST(Viewer, ReloadDelivery) {
+    vui::UiSession session(vui::MutationReporting::All, { usize(1), usize(1) });
+    auto&          document = session.document();
+    document.mount(document.create<vui::Stack>({}).unwrap()).unwrap();
+    auto advance = [&] {
+        session.advance({}, { 1, {} }, { { 60, 60 }, 1, 1 }).unwrap();
+    };
+    advance();
+    viewer::Reload unused(session);
+    unused.close();
+    rstd_assert(unused.request("data/triangle.glb"_str).is_err());
+    rstd::sync::Mutex<unsigned> wakes { 0 };
+    rstd::sync::Condvar         changed;
+    const auto                  owner = rstd::thread::current_id();
+    auto                        waker = vui::FrameWaker::make([&] {
+        if (rstd::thread::current_id() == owner) return vui::FrameWakeResult::Queued;
+        auto count = wakes.lock().unwrap();
+        if (++*count == 1) return vui::FrameWakeResult::Failed;
+        changed.notify_one();
+        return vui::FrameWakeResult::Queued;
+    });
+    session.set_frame_waker(Some(rstd::move(waker))).unwrap();
+    viewer::Reload reload(session);
+    reload.request("data/missing.gltf"_str).unwrap();
+    {
+        auto count  = wakes.lock().unwrap();
+        auto result = changed.wait_timeout_while(
+            count, rstd::time::Duration::from_secs(u64(5)), [](unsigned n) {
+                return n < 2;
+            });
+        rstd_assert(! result.timed_out() && *count == 2);
+    }
+    session.set_frame_waker(None()).unwrap();
+    rstd_assert(session.delivery_pending() && ! reload.ready());
+    reload.request("data/triangle.glb"_str).unwrap();
+    wait_for_reload(session);
+    advance();
+    rstd_assert(reload.take().unwrap().is_ok());
+    reload.request("data/triangle.glb"_str).unwrap();
+    wait_for_reload(session);
+    advance();
+    rstd_assert(reload.ready());
+    reload.request("data/missing.gltf"_str).unwrap();
+    rstd_assert(! reload.ready());
+    wait_for_reload(session);
+    advance();
+    rstd_assert(reload.take().unwrap().is_err());
+
+    auto busy = session
+                    .receiver<int>([](int) {
+                    })
+                    .unwrap();
+    busy.sender().try_send(1).unwrap();
+    for (unsigned i = 0; i < 20; ++i) reload.request("data/missing.gltf"_str).unwrap();
+    reload.request("data/triangle.gltf"_str).unwrap();
+    advance();
+    wait_for_reload(session);
+    advance();
+    auto accepted = reload.take().unwrap().unwrap();
+    rstd_assert(accepted.asset->source.as_str() == "data/triangle.gltf"_str);
+    reload.request("data/triangle.glb"_str).unwrap();
+    wait_for_reload(session);
+    reload.close();
+    rstd_assert(! session.delivery_pending() && ! reload.ready());
+    rstd_assert(reload.request("data/triangle.glb"_str).is_err());
+    session.close().unwrap();
+}
+
 TEST(Viewer, Controls) {
     auto                asset = gltf::LoadAsset("data/triangle.gltf"_str).unwrap();
     gltf::SceneInstance instance(asset.clone());
@@ -232,12 +309,31 @@ TEST(Viewer, Controls) {
     rstd::uint64_t output_version {};
     auto           prepared   = renderer.prepare(asset.clone()).unwrap();
     auto           generation = asset->generation;
-    rstd_assert(
-        viewer::reload(renderer, "data/missing.gltf"_str, asset, prepared, instance).is_err());
+    viewer::Reload                  reload(session);
+    Option<gltf::BoundPresentation> settings;
+    gltf::PrepareOptions            prepare;
+    auto                            replace = [&](ref<str> path, ref<str> profile = {}) {
+        reload.request(path, profile).unwrap();
+        wait_for_reload(session);
+        session.advance({}, { ++time, {} }, { { 960, height }, 1, 1 }).unwrap();
+        return viewer::apply_reload(
+            renderer, reload.take().unwrap(), asset, prepared, instance, settings, prepare);
+    };
+    rstd_assert(replace("data/missing.gltf"_str).is_err());
     rstd_assert(asset->generation == generation && prepared.generation() == generation &&
                 instance.asset().generation == generation);
-    viewer::reload(renderer, "data/triangle.glb"_str, asset, prepared, instance).unwrap();
+    replace("data/triangle.glb"_str).unwrap();
     rstd_assert(asset->generation != generation && prepared.generation() == asset->generation);
+    replace("samples/AnimatedMorphCube.glb"_str, "samples/presentation.json"_str).unwrap();
+    generation = asset->generation;
+    rstd_assert(settings && settings->generation() == generation);
+    rstd_assert(gltf::ResolvePresentation(*settings, instance).is_ok());
+    // This presentation expects a single scene root. The triangle has two.
+    rstd_assert(replace("data/triangle.glb"_str, "samples/presentation.json"_str).is_err());
+    rstd_assert(asset->generation == generation && prepared.generation() == generation &&
+                settings->generation() == generation);
+    rstd_assert(gltf::ResolvePresentation(*settings, instance).is_ok());
+    reload.close();
     gltf::OrbitCamera camera;
     camera.fit(instance.bounds());
     auto frame = output.render(renderer, prepared, instance, camera.view(1)).unwrap();

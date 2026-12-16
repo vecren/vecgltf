@@ -173,10 +173,13 @@ struct TimelineBehavior {
     }
 };
 struct TimelineDescriptor {
-    using State = TimelineBehavior;
+    using Node = TimelineBehavior;
     rstd::rc::Rc<Timeline> controller;
-    auto                   create() const -> State { return { controller }; }
-    void update(State& state, cx::BehaviorContext&) const { state.controller = controller; }
+    auto create() const -> cx::ComposeResult<Node> { return Ok(Node { controller }); }
+    auto update(Node& node, cx::BehaviorContext&) const -> cx::ComposeResult<empty> {
+        node.controller = controller;
+        return Ok(empty {});
+    }
 };
 struct CaptionTag {};
 struct PanelModel {
@@ -231,17 +234,15 @@ struct PanelModel {
         return cx::component<CaptionTag>(
             cx::Key { unsigned(caption) + 1 },
             [value, x, y, size, color, bold, width, height, clipped](
-                cx::CompositionContext& scope) -> cx::ComposeResult<cx::Element> {
-                auto read = scope.read(value);
-                if (read.is_err()) return Err(read.unwrap_err());
-                auto result =
-                    label(read.unwrap().value().as_str(), x, y, size, color, bold, width, height);
+                cx::CompositionContext& scope) -> cx::Element {
+                auto read   = cx::require(scope.read(value));
+                auto result = label(read.value().as_str(), x, y, size, color, bold, width, height);
                 if (clipped)
                     result = result.style(NodeStyleBuilder { panel_box(x, y, width, height) }
                                               .hit_test_visible(false)
                                               .clip({ true, { 0, 0, width, 22 }, 0 })
                                               .build());
-                return Ok(rstd::move(result));
+                return result;
             });
     }
     auto button(cx::Element caption, double x, double y, double width, Action action) const
@@ -281,7 +282,7 @@ struct PanelModel {
                        .focusable(true)
                        .build())
             .key(cx::Key { key })
-            .behavior(cx::Key { 1 }, TimelineDescriptor { rstd::move(controller) });
+            .behavior(TimelineDescriptor { rstd::move(controller) });
     }
     auto content(double height) const -> cx::Element {
         return cx::scroll_view(
@@ -347,10 +348,8 @@ public:
         composition_
             ->set_content(cx::with_constraints(
                 cx::Key { 1 },
-                [model = model_.clone()](cx::CompositionContext&, LayoutConstraints constraints)
-                    -> cx::ComposeResult<cx::Element> {
-                    return Ok(
-                        model->content(constraints.max_height.unwrap_or(constraints.min_height)));
+                [model = model_.clone()](cx::CompositionContext&, LayoutConstraints constraints) {
+                    return model->content(constraints.max_height.unwrap_or(constraints.min_height));
                 }))
             .unwrap();
     }

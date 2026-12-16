@@ -56,20 +56,7 @@ int main(int argc, char** argv) {
             options.render.exposure = specification->display.exposure;
         else
             options.render.exposure *= specification->display.exposure;
-        if (! options.render_overrides.tone_mapping)
-            options.render.tone_mapping = specification->display.tone_mapping;
         if (! options.render_overrides.background) options.render.background = scene.background;
-        if (! options.render_overrides.ibl_intensity)
-            options.render.ibl_intensity = scene.ibl_intensity;
-        options.render.background_intensity = scene.background_intensity;
-        options.render.world_to_environment = scene.world_to_environment;
-        options.render.directional_lights   = scene.directional_lights;
-        options.render.point_lights         = scene.point_lights;
-        options.render.alpha_dither_seed    = scene.alpha_dither_seed;
-        options.render.shadow_catcher       = scene.shadow_catcher;
-        options.prepare.material_overrides  = specification->material_overrides;
-        options.render.background_color =
-            options.render_overrides.background ? None() : scene.background_color;
         if (options.render_overrides.direct_light) {
             options.render.directional_lights =
                 gltf::DirectionalLights(Vec<gltf::DirectionalLight> {});
@@ -266,7 +253,9 @@ int main(int argc, char** argv) {
     auto           prepared = preparing.unwrap();
     auto           source   = vui::ContentSource::create(producer).unwrap();
     vui::UiSession session;
+    viewer::Reload reload(session);
     if (! options.headless) {
+        session.set_frame_waker(window.event_waker()).unwrap();
         session.input().set_native_capture([&](vui::PointerKind kind, bool enabled) {
             return window.capture(kind, enabled);
         });
@@ -392,7 +381,7 @@ int main(int argc, char** argv) {
     rstd::uint64_t           previous {}, serial {};
     unsigned                 completed {};
     Option<vui::gpu::Pixels> last_capture;
-    bool                     close {}, refresh_surface {}, redraw_pending { true };
+    bool                     close {}, suspended {}, refresh_surface {}, redraw_pending { true };
     while (! close) {
         vui::host::WindowEvents events;
         vui::FrameTiming        timing;
@@ -400,13 +389,13 @@ int main(int argc, char** argv) {
             events.surface = { { double(extent.width), double(extent.height) }, 1, 1 };
             timing.now_ns  = ++serial * 16'666'667;
         } else {
-            auto waited = window.wait(
-                ! completed
-                    ? 0
-                    : (options.frames || cameras.animating() ||
-                               (instance.playing() && instance.animation() != gltf::invalid_index)
-                           ? 16
-                           : 1000));
+            bool work    = ! completed || reload.ready() || session.delivery_pending();
+            bool animate = redraw_pending || options.frames || cameras.animating() ||
+                           session.frame_requested() || session.continuous_advance() ||
+                           (instance.playing() && instance.animation() != gltf::invalid_index);
+            auto wait_ms = ! suspended && animate ? 16 : 1000;
+            if (! suspended && work) wait_ms = 0;
+            auto waited = window.wait(wait_ms);
             if (waited.is_err()) return gpu_error(waited.unwrap_err());
             events = rstd::move(waited).unwrap();
             if (! startup_input.is_empty()) {
@@ -419,7 +408,8 @@ int main(int argc, char** argv) {
                 if (event.type == vui::EventType::KeyDown && event.key == vui::Key::Escape)
                     close = true;
             if (close) break;
-            if (events.suspended.unwrap_or(false)) {
+            suspended = events.suspended.unwrap_or(false);
+            if (suspended) {
                 session.advance(events.input.as_slice(), timing, events.surface).unwrap();
                 if (panel && ! (*panel)->check()) return 1;
                 refresh_surface = true;
@@ -427,7 +417,10 @@ int main(int argc, char** argv) {
                 continue;
             }
             auto size = window.pixel_extent();
-            if (! size.width || ! size.height) continue;
+            if (! size.width || ! size.height) {
+                suspended = true;
+                continue;
+            }
             if (refresh_surface || size.width != extent.width || size.height != extent.height) {
                 auto resized = ui_renderer.resize(size);
                 if (resized.is_err()) return gpu_error(resized.unwrap_err());
@@ -575,24 +568,28 @@ int main(int argc, char** argv) {
                         gltf::DebugView((unsigned(options.render.debug) + 1) % 6);
                     break;
                 case viewer::Action::Reload: {
-                    auto replaced = viewer::reload(renderer,
-                                                   options.path.as_str(),
-                                                   asset,
-                                                   prepared,
-                                                   instance,
-                                                   options.prepare);
-                    if (replaced.is_err()) {
-                        auto error = replaced.unwrap_err();
-                        status = rstd::format("加载失败：{}\n{}", error.location, error.message);
-                        break;
-                    }
-                    instance.set_looping(looping);
-                    options.fixed_time = false;
-                    cameras.fit(instance);
-                    status = "模型已重新加载"_Str;
+                    auto requested =
+                        reload.request(options.path.as_str(), options.settings_file.as_str());
+                    status = requested.is_ok() ? "正在加载模型…"_Str : "无法启动模型加载"_Str;
                     break;
                 }
                 }
+            }
+        }
+        // Both input and post-submit UI advances can deliver a load. Replace GPU resources only here.
+        if (auto loaded = reload.take()) {
+            changed       = true;
+            auto replaced = viewer::apply_reload(
+                renderer, loaded.unwrap(), asset, prepared, instance, settings, options.prepare);
+            if (replaced.is_err()) {
+                auto error = replaced.unwrap_err();
+                status     = rstd::format("加载失败：{}\n{}", error.location, error.message);
+            } else {
+                instance.set_looping(looping);
+                options.fixed_time = false;
+                cameras.fit(instance);
+                previous = 0;
+                status   = "模型已重新加载"_Str;
             }
         }
         float camera_before = cameras.track().time();
@@ -627,7 +624,8 @@ int main(int argc, char** argv) {
         if (display) {
             display_options              = settings->spec().display;
             display_options.exposure     = options.render.exposure;
-            display_options.tone_mapping = options.render.tone_mapping;
+            if (options.render_overrides.tone_mapping)
+                display_options.tone_mapping = options.render.tone_mapping;
             if (options.render.debug != gltf::DebugView::None) {
                 display_options              = gltf::DisplayOptions {};
                 display_options.tone_mapping = gltf::ToneMapping::Linear;
@@ -685,18 +683,18 @@ int main(int argc, char** argv) {
         Option<gltf::SceneOptions>                  scene_options;
         Option<gltf::RenderTarget>                  scene_target;
         if (display) {
-            gltf::SceneOptions current;
-            current.debug                = options.render.debug;
-            current.background           = options.render.background;
-            current.direct_light         = options.render.direct_light;
-            current.ibl_intensity        = options.render.ibl_intensity;
-            current.directional_lights   = options.render.directional_lights;
-            current.world_to_environment = options.render.world_to_environment;
-            current.background_intensity = options.render.background_intensity;
-            current.point_lights         = options.render.point_lights;
-            current.background_color     = options.render.background_color;
-            current.alpha_dither_seed    = options.render.alpha_dither_seed;
-            current.shadow_catcher       = options.render.shadow_catcher;
+            auto current       = settings->spec().scene;
+            current.debug      = options.render.debug;
+            current.background = options.render.background;
+            if (options.render_overrides.background) current.background_color = None();
+            if (options.render_overrides.ibl_intensity)
+                current.ibl_intensity = options.render.ibl_intensity;
+            if (options.render_overrides.direct_light) {
+                current.direct_light       = options.render.direct_light;
+                current.directional_lights = options.render.directional_lights;
+                current.point_lights       = options.render.point_lights;
+                current.spot_lights        = options.render.spot_lights;
+            }
             auto resolved = gltf::ResolvePresentation(*settings,
                                                       instance,
                                                       { .camera  = camera_frame,
@@ -828,6 +826,7 @@ int main(int argc, char** argv) {
     }
     if (last_capture.is_some() && ! capture(last_capture.take().unwrap(), options.capture.as_str()))
         return 1;
+    reload.close();
     source.close().unwrap();
     session.close().unwrap();
     renderer.close();
